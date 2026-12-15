@@ -1,0 +1,15 @@
+{{#if tools}}
+{{forTools}}
+{{/if}}
+
+{{#if clientInstructions}}
+{{clientInstructions}}
+{{else}}
+{{fallback}}
+{{/if}}
+
+{{#if tools}}
+The nanocoder tools available in this project:
+
+{{tools}}
+{{/if}}

@@ -3,15 +3,14 @@
   nanocoder,
   lumo-tamer,
   name ? "nanocoder-lumo",
-  toolMode ? "native",
   port ? 3033,
 }:
 let
   inherit (pkgs) lib;
 
   models = [
-    "lumo"
     "lumo-max"
+    "lumo"
     "lumo-lite"
     "apertus-15"
   ];
@@ -19,8 +18,18 @@ let
   tamerSettings = (pkgs.formats.yaml { }).generate "lumo-tamer-managed.yaml" {
     server = {
       inherit port;
-      customTools.enabled = toolMode == "native";
-      instructions.injectInto = "last";
+      nativeTools = false;
+      customTools.enabled = true;
+      instructions = {
+        injectInto = "last";
+        template = builtins.readFile ./instructions/template.txt;
+        forTools = builtins.readFile ./instructions/for-tools.txt;
+        forToolBounce = builtins.readFile ./instructions/for-tool-bounce.txt;
+      };
+      reasoning = {
+        default = "high";
+        surfaceThinking = true;
+      };
       log.target = "file";
     };
     # Own keychain entry, so the vault key of an existing lumo-tamer setup is never read or replaced.
@@ -41,7 +50,7 @@ let
       tune = {
         enabled = true;
         toolProfile = "nano";
-        inherit toolMode;
+        toolMode = "native";
       };
     };
   };
@@ -64,7 +73,6 @@ pkgs.writeShellApplication {
       tamerSettings
       agentsConfig
       port
-      toolMode
       models
       ;
   };
@@ -164,7 +172,7 @@ pkgs.writeShellApplication {
   '';
 
   meta = {
-    description = "nanocoder against Proton Lumo through a private lumo-tamer server (${toolMode} tool calls)";
+    description = "nanocoder against Proton Lumo through a private lumo-tamer server";
     platforms = lib.platforms.linux;
     mainProgram = name;
   };

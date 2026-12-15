@@ -11,7 +11,7 @@ or a name looked up in ./tests/tool-calls/configurations, then in the bundled co
 Options:
   -n N               runs per task (default 5)
   --layer L          proxy, agent or both (default both)
-  --model M          Lumo model (default lumo)
+  --model M          Lumo model (default lumo-max)
   --tasks LIST       comma separated subset of: read,create,edit,shell,chain
   --results FILE     results table to append to (default ./tests/tool-calls/results.md if present)
   --login-home DIR   lumo-tamer home holding the login (default \$XDG_STATE_HOME/lumo-nanocoder)
@@ -22,7 +22,7 @@ EOF
 
 runs=5
 layer=both
-model=lumo
+model=lumo-max
 tasks=read,create,edit,shell,chain
 results=""
 login_home="${XDG_STATE_HOME:-$HOME/.local/state}/lumo-nanocoder"
@@ -120,8 +120,6 @@ jq --argjson o "$override" '
   (. * ($o | del(.provider)))
   | .nanocoder.providers |= map(if .name == "lumo" then . * ($o.provider // {}) else . end)
 ' "$BASE_AGENTS" > "$NANOCODER_CONFIG_DIR/agents.config.json"
-
-tool_mode="$(jq -r '.nanocoder.tune.toolMode // "native"' "$NANOCODER_CONFIG_DIR/agents.config.json")"
 
 "$LAUNCHER" server > "$work/server.out" 2>&1 &
 server_pid=$!
@@ -234,19 +232,12 @@ proxy_check() {
     | curl -sS --max-time "${TOOL_CALL_EVAL_TIMEOUT:-300}" -H "Authorization: Bearer $api_key" \
       -H 'Content-Type: application/json' --data @- "$base/chat/completions")" || return 1
   echo "$response" > "$request.response.json"
-  if [ "$tool_mode" = native ]; then
-    names="$(echo "$response" | jq -r '
-      .choices[0].message.tool_calls // [] | .[]
-      | select(.function.arguments | (try fromjson catch null) | type == "object")
-      | .function.name')" || return 1
-    for tool in $(expected_tools "$task"); do
-      grep -qx "$tool" <<< "$names" && return 0
-    done
-    return 1
-  fi
+  names="$(echo "$response" | jq -r '
+    .choices[0].message.tool_calls // [] | .[]
+    | select(.function.arguments | (try fromjson catch null) | type == "object")
+    | .function.name')" || return 1
   for tool in $(expected_tools "$task"); do
-    echo "$response" | jq -r '.choices[0].message.content // ""' \
-      | grep -Eq "<$tool>|\"name\"[[:space:]]*:[[:space:]]*\"$tool\"" && return 0
+    grep -qx "$tool" <<< "$names" && return 0
   done
   return 1
 }

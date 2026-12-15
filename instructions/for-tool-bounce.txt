@@ -1,0 +1,1 @@
+That went to your built-in tool system, which cannot see my files. Write the tool call for nanocoder as JSON in a ```json code block instead, with every parameter inside "arguments", like this:
