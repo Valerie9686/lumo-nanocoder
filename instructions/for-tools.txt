@@ -7,6 +7,10 @@ This is how nanocoder recognises a tool call: a ```json code block containing on
 ```json
 {"name": "{{prefix}}execute_bash", "arguments": {"command": "ls -la"}}
 ```
+```json
+{"name": "{{prefix}}write_plan", "arguments": {"content": "# Plan\n\n## Summary\n..."}}
+```
+Long content such as a plan or a whole file still goes inside "arguments" of a fenced call with "name". Never send only the arguments object.
 nanocoder will not recognise this one, because "command" is outside "arguments":
 ```
 {"name": "{{prefix}}execute_bash", "command": "ls -la"}

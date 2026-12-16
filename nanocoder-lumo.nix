@@ -49,7 +49,6 @@ let
       ];
       tune = {
         enabled = true;
-        toolProfile = "nano";
         toolMode = "native";
       };
     };

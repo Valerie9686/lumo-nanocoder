@@ -29,7 +29,12 @@
       let
         pkgs = import nixpkgs { inherit system; };
 
-        nanocoder-pkg = nanocoder.packages.${system}.default;
+        nanocoder-pkg = nanocoder.packages.${system}.default.overrideAttrs (old: {
+          postInstall = (old.postInstall or "") + ''
+            mkdir -p $out/lib/${old.pname}/source/subagents
+            cp -r source/subagents/built-in $out/lib/${old.pname}/source/subagents/
+          '';
+        });
         # server.nativeTools: true (upstream default list), false (no native tools) or a list of tool names.
         lumo-tamer = lumo-tamer-nix.packages.${system}.lumo-tamer.overrideAttrs (old: {
           postPatch = (old.postPatch or "") + ''
