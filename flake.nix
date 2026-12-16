@@ -37,6 +37,11 @@
         });
         # server.nativeTools: true (upstream default list), false (no native tools) or a list of tool names.
         lumo-tamer = lumo-tamer-nix.packages.${system}.lumo-tamer.overrideAttrs (old: {
+          # Recover tool calls Lumo emits in odd shapes, and server.stallRetry for announced-but-missing calls.
+          patches = (old.patches or [ ]) ++ [ ./patches/lumo-tamer/tool-call-recovery.patch ];
+          preBuild = (old.preBuild or "") + ''
+            npx vitest run tests/unit/tool-call-recovery.test.ts tests/unit/stall-retry.test.ts tests/unit/streaming-tool-detector.test.ts tests/unit/lumo-client.test.ts
+          '';
           postPatch = (old.postPatch or "") + ''
             substituteInPlace src/app/config.ts \
               --replace-fail "  customTools: customToolsConfigSchema," \

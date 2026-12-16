@@ -5,11 +5,13 @@
 This flake glues the pieces together:
 
 - Builds a `nanocoder-lumo` launcher that starts a local lumo-tamer server (OpenAI-compatible, on `127.0.0.1:3033`), generates an API key and vault key for it, wires nanocoder to that endpoint, and then drops you into a nanocoder session using Lumo as the model provider.
-- Patches lumo-tamer with two extra server options, applied at Nix build time so no upstream fork is needed:
+- Patches lumo-tamer with extra server options, applied at Nix build time so no upstream fork is needed:
   - `server.nativeTools` — `true` (upstream default tool set), `false` (none, so all tools come from nanocoder), or an explicit list of Lumo native tool names (`proton_info`, `web_search`, `weather`, `stock`, `cryptocurrency`). Defaults to `false` in this launcher.
   - `server.upstreamRetries` — how many times to retry a Lumo request after a transient network error (fetch failed, terminated, socket hang up, `ECONNRESET`, …), only while nothing has been streamed to the client yet. Defaults to `2`.
+  - `server.stallRetry` — when Lumo announces an action (a message ending in `:`, or a last sentence like "Let me …" / "I'll …") but sends no tool call, ask it once for the call (`instructions/for-tool-stall.txt`) and stream the reply after the original text. Defaults to `true` in this launcher.
+- Patches lumo-tamer's tool-call detector (`patches/lumo-tamer/tool-call-recovery.patch`) to also pick up calls wrapped in `{"tool_calls": [...]}` / `{"function_call": ...}`, calls placed mid-line after prose, and calls that only lack their closing brackets at the end of the message. Its unit tests run during the build.
 - Patches nanocoder to ship its built-in subagents with the package.
-- Injects instruction templates from `instructions/` (base template, tool-specific text, and a bounce message for unsupported tools) into the Lumo conversation.
+- Injects instruction templates from `instructions/` (base template, tool-specific text, a bounce message for unsupported tools, and the stall-retry prompt) into the Lumo conversation.
 
 ## Usage
 
@@ -76,7 +78,8 @@ The state directories, login flow, and launcher subcommands are the same as in p
 - `flake.nix` — flake entry point: packages, checks, dev shell, and the lumo-tamer/nanocoder patches.
 - `hm-module.nix` — Home Manager module (exported as `homeManagerModules.default`).
 - `nanocoder-lumo.nix` — the launcher builder (config generation, secret handling, server lifecycle).
-- `instructions/` — instruction texts injected into Lumo requests (`template.txt`, `for-tools.txt`, `for-tool-bounce.txt`).
+- `instructions/` — instruction texts injected into Lumo requests (`template.txt`, `for-tools.txt`, `for-tool-bounce.txt`, `for-tool-stall.txt`).
+- `patches/lumo-tamer/` — source patches applied to lumo-tamer at build time.
 - `tests/tool-calls/` — tool-call reliability harness (`tool-call-eval`).
 - `tests/mock-server/` — flake check that exercises the stack against lumo-tamer's mock.
 

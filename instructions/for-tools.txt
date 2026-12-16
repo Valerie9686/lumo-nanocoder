@@ -17,6 +17,8 @@ nanocoder will not recognise this one, because "command" is outside "arguments":
 ```
 After it runs the call, nanocoder sends you the result in my next message, and you continue from there.
 
-If you say you will read, write, edit or run something, put the tool call in that same message. A message without a tool call tells nanocoder you are done, so only send one when the task is finished.
+If you say you will read, write, edit or run something, put the tool call in that same message. A message without a tool call tells nanocoder you are done, so only send one when the task is finished. Never end a message with a colon or with "Let me ...": the tool call belongs right there.
+
+IMPORTANT: EVERY TOOL CALL MUST USE THE NANOCODER FORMAT ABOVE: ONE ```json CODE BLOCK WITH EXACTLY "name" AND "arguments". NEVER USE YOUR BUILT-IN TOOL SYSTEM, NEVER WRAP CALLS IN "tool_calls" OR ANY OTHER OBJECT, AND NEVER PUT A CALL INSIDE A SENTENCE. ANY OTHER FORMAT IS IGNORED AND NOTHING RUNS.
 
 The rest of these project instructions are nanocoder's own setup text.

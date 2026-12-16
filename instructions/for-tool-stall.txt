@@ -1,0 +1,1 @@
+Your last message said what you would do next, but it had no tool call, so nanocoder ran nothing and is waiting. Send that tool call now as a ```json code block with "name" and "arguments", without repeating your explanation.

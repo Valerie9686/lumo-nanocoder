@@ -1,0 +1,563 @@
+diff --git a/config.defaults.yaml b/config.defaults.yaml
+index 4b7b6ea..3932d93 100644
+--- a/config.defaults.yaml
++++ b/config.defaults.yaml
+@@ -200,6 +200,10 @@ server:
+   # Enable Lumo's native web_search tool (and other external tools: weather, stock, cryptocurrency)
+   enableWebSearch: false
+ 
++  # Re-prompt Lumo once when it announces an action (e.g. a message ending in ":")
++  # but sends no tool call; the follow-up is streamed after the original text
++  stallRetry: false
++
+   # Custom tool detection for API clients
+   # Enable detection of JSON tool calls in Lumo's responses
+   # WARNING: When enabled, Lumo can trigger actions via API clients!
+@@ -281,6 +285,10 @@ server:
+     forToolBounce: |
+       You tried to call a custom tool using your built-in tool system, but custom tools must be called by outputting JSON text within a code block. Please output the tool call as JSON, like this:
+ 
++    # Sent (with stallRetry) when Lumo said what it would do next but sent no tool call.
++    forToolStall: |
++      Your last message said what you would do next, but it contained no tool call, so nothing ran. Output that tool call now as JSON in a code block, without repeating your explanation.
++
+ 
+ 
+ 
+diff --git a/src/api/routes/chat-completions/index.ts b/src/api/routes/chat-completions/index.ts
+index 4d75a44..7913c1f 100644
+--- a/src/api/routes/chat-completions/index.ts
++++ b/src/api/routes/chat-completions/index.ts
+@@ -231,6 +231,7 @@ async function handleChatRequest(
+             : undefined,
+           maxImagesPerRequest: imagesConfig.maxImagesPerRequest,
+           enableDescribeImageTool: imagesConfig.enableDescribeImageTool,
++          customToolCallsDetected: ctx.hasCustomTools ? () => processor.toolCallsEmitted.length > 0 : undefined,
+         })
+       );
+ 
+diff --git a/src/api/routes/responses/request-handlers.ts b/src/api/routes/responses/request-handlers.ts
+index 8191433..3c0c997 100644
+--- a/src/api/routes/responses/request-handlers.ts
++++ b/src/api/routes/responses/request-handlers.ts
+@@ -259,6 +259,7 @@ export async function handleRequest(
+               : undefined,
+           maxImagesPerRequest: imagesConfig.maxImagesPerRequest,
+           enableDescribeImageTool: imagesConfig.enableDescribeImageTool,
++          customToolCallsDetected: ctx.hasCustomTools ? () => processor.toolCallsEmitted.length > 0 : undefined,
+         }),
+       );
+ 
+diff --git a/src/api/tools/streaming-tool-detector.ts b/src/api/tools/streaming-tool-detector.ts
+index 41afc93..e2f9ae0 100644
+--- a/src/api/tools/streaming-tool-detector.ts
++++ b/src/api/tools/streaming-tool-detector.ts
+@@ -11,7 +11,7 @@
+  */
+ 
+ import { JsonBraceTracker } from './json-brace-tracker.js';
+-import { isToolCallJson, parseToolCallJson, type ParsedToolCall } from './types.js';
++import { closeTruncatedJson, extractToolCalls, type ParsedToolCall } from './types.js';
+ import { logger } from '../../app/logger.js';
+ import { getCustomToolsConfig } from '../../app/config.js';
+ import { stripToolPrefix } from './prefix.js';
+@@ -51,6 +51,8 @@ export class StreamingToolDetector {
+   private static readonly CODE_FENCE_END = /```/;
+   private static readonly CODE_FENCE_MARKER = '```';
+   private static readonly RAW_JSON_START = /\{[\s"']/;
++  /** Mid-line raw JSON, only when the first key is one a tool call starts with. */
++  private static readonly INLINE_TOOL_JSON_START = /(\{\s*"(?:name|tool_calls|function_call|type)"\s*:)/;
+ 
+   private showSnippet(index: number) {
+     return this.pendingText.substring(Math.max(index - 7, 0), index + 7).replace(/\n/g, "\\n");
+@@ -122,7 +124,12 @@ export class StreamingToolDetector {
+ 
+     // Look for raw JSON start (but be careful - need context)
+     // Only match if it looks like start of a tool call object
+-    const jsonMatch = this.pendingText.match(/(?:^|\n)\s*(\{[\n\s]*")/);
++    const lineMatch = this.pendingText.match(/(?:^|\n)\s*(\{[\n\s]*")/);
++    const inlineMatch = this.pendingText.match(StreamingToolDetector.INLINE_TOOL_JSON_START);
++    const objectStart = (m: RegExpMatchArray) => (m.index ?? 0) + m[0].length - m[1].length;
++    const jsonMatch = lineMatch && inlineMatch
++      ? (objectStart(lineMatch) <= objectStart(inlineMatch) ? lineMatch : inlineMatch)
++      : lineMatch ?? inlineMatch;
+     if (jsonMatch && jsonMatch.index !== undefined) {
+       logger.debug(`Raw JSON opener found: ${this.showSnippet(jsonMatch.index)}`);
+ 
+@@ -139,7 +146,11 @@ export class StreamingToolDetector {
+     }
+ 
+     // No pattern found - emit all but keep last few chars for partial match detection
+-    const keepChars = 10; // Keep enough for "```" pattern
++    // Keep enough for "```", or for an inline tool-call opener cut off mid-key.
++    const lastBrace = this.pendingText.lastIndexOf('{');
++    const keepChars = lastBrace >= 0 && this.pendingText.length - lastBrace <= 20
++      ? Math.max(10, this.pendingText.length - lastBrace)
++      : 10;
+     if (this.pendingText.length > keepChars) {
+       result.textToEmit += this.pendingText.slice(0, -keepChars);
+       this.pendingText = this.pendingText.slice(-keepChars);
+@@ -233,9 +244,9 @@ export class StreamingToolDetector {
+ 
+     // Exactly one top-level JSON object per fence is the expected case.
+     for (const jsonStr of results) {
+-      const toolCall = this.tryParseToolCall(jsonStr.trim());
+-      if (toolCall) {
+-        result.completedToolCalls.push(toolCall);
++      const toolCalls = this.tryParseToolCall(jsonStr.trim());
++      if (toolCalls.length > 0) {
++        result.completedToolCalls.push(...toolCalls);
+       } else {
+         // Not a tool call - re-wrap as a code fence, matching the generic
+         // path (completeCodeFence) so illustrative JSON snippets still
+@@ -319,9 +330,9 @@ export class StreamingToolDetector {
+     this.codeFenceFlavor = 'unknown';
+ 
+     // Try to parse as tool call
+-    const toolCall = this.tryParseToolCall(this.buffer.trim());
+-    if (toolCall) {
+-      result.completedToolCalls.push(toolCall);
++    const toolCalls = this.tryParseToolCall(this.buffer.trim());
++    if (toolCalls.length > 0) {
++      result.completedToolCalls.push(...toolCalls);
+     } else {
+       // Not a valid tool call, emit as text with code fence formatting
+       result.textToEmit += '```\n' + this.buffer + '```';
+@@ -342,9 +353,9 @@ export class StreamingToolDetector {
+       // At least one JSON object completed
+       for (const json of completedJsons) {
+         logger.debug('Raw JSON ending found');
+-        const toolCall = this.tryParseToolCall(json.trim());
+-        if (toolCall) {
+-          result.completedToolCalls.push(toolCall);
++        const toolCalls = this.tryParseToolCall(json.trim());
++        if (toolCalls.length > 0) {
++          result.completedToolCalls.push(...toolCalls);
+         } else {
+           // Not a valid tool call, emit as text
+           result.textToEmit += json;
+@@ -388,20 +399,19 @@ export class StreamingToolDetector {
+    * Strips the configured prefix from the tool name.
+    * Only logs/tracks as invalid if content appears to be an attempted tool call (has a name).
+    */
+-  private tryParseToolCall(content: string): ParsedToolCall | null {
++  private tryParseToolCall(content: string, track = true): ParsedToolCall[] {
+     try {
+       const parsed = JSON.parse(content);
+-      if (isToolCallJson(parsed)) {
+-        const normalized = parseToolCallJson(parsed);
+-        if (!normalized) return null;
++      const calls = extractToolCalls(parsed);
++      if (calls.length > 0) {
+         const prefix = getCustomToolsConfig().prefix;
+-        const toolName = stripToolPrefix(normalized.name, prefix);
+         logger.info(`Tool call detected: ${content.replace(/\n/g, ' ').substring(0, 100)}...`);
+-        return {
+-          name: toolName,
+-          arguments: normalized.arguments,
+-        };
++        return calls.map((call) => ({
++          name: stripToolPrefix(call.name, prefix),
++          arguments: call.arguments,
++        }));
+       }
++      if (!track) return [];
+       // JSON parsed but schema invalid - only track if it has a name (looks like attempted tool call)
+       if ('name' in parsed && typeof parsed.name === 'string') {
+         const prefix = getCustomToolsConfig().prefix;
+@@ -410,6 +420,7 @@ export class StreamingToolDetector {
+       }
+       // Otherwise it's just regular JSON, don't track
+     } catch {
++      if (!track) return [];
+       // JSON parse failed - only track if regex finds a name (looks like attempted tool call)
+       const toolName = this.extractToolName(content);
+       if (toolName) {
+@@ -417,7 +428,7 @@ export class StreamingToolDetector {
+       }
+       // Otherwise it's just broken/regular JSON, don't track
+     }
+-    return null;
++    return [];
+   }
+ 
+   /**
+@@ -453,9 +464,16 @@ export class StreamingToolDetector {
+         // End-of-stream fallback: try JSON.parse on the complete buffer.
+         // Catches edge cases where char-by-char tracking failed but JSON is actually complete.
+         if (this.state === 'in_raw_json' || isJsonFence) {
+-          const toolCall = this.tryParseToolCall(trackerBuffer.trim());
+-          if (toolCall) {
+-            result.completedToolCalls.push(toolCall);
++          const trimmed = trackerBuffer.trim();
++          const closed = closeTruncatedJson(trimmed);
++          let toolCalls = closed ? this.tryParseToolCall(closed, false) : [];
++          if (toolCalls.length > 0) {
++            logger.info('Repaired truncated tool call JSON at end of stream');
++          } else {
++            toolCalls = this.tryParseToolCall(trimmed);
++          }
++          if (toolCalls.length > 0) {
++            result.completedToolCalls.push(...toolCalls);
+             this.jsonTracker.reset();
+             this.state = 'normal';
+             this.codeFenceFlavor = 'unknown';
+diff --git a/src/api/tools/types.ts b/src/api/tools/types.ts
+index bb39df4..4b4c8de 100644
+--- a/src/api/tools/types.ts
++++ b/src/api/tools/types.ts
+@@ -63,3 +63,50 @@ export function parseToolCallJson(json: unknown): ParsedToolCall | null {
+ 
+   return null;
+ }
++
++/**
++ * All tool calls carried by a JSON value: the value itself, or the entries of an
++ * OpenAI-style `tool_calls` array / `function_call` object wrapping them.
++ */
++export function extractToolCalls(json: unknown): ParsedToolCall[] {
++  if (isToolCallJson(json)) {
++    const call = parseToolCallJson(json);
++    return call ? [call] : [];
++  }
++  if (typeof json !== 'object' || json === null || Array.isArray(json)) return [];
++  const obj = json as Record<string, unknown>;
++  const wrapped = obj.tool_calls ?? obj.function_call;
++  const items = Array.isArray(wrapped) ? wrapped : wrapped ? [wrapped] : [];
++  return items.flatMap((item) => {
++    if (!isToolCallJson(item)) return [];
++    const call = parseToolCallJson(item);
++    return call ? [call] : [];
++  });
++}
++
++/**
++ * Close a JSON text that only lacks closing brackets after a complete value, e.g.
++ * `{"name":"x","arguments":{"a":"b"}`. Anything cut off mid-value (open string,
++ * trailing `,`, `:`, `{` or `[`) returns null, so partial content never runs.
++ */
++export function closeTruncatedJson(text: string): string | null {
++  const closers: string[] = [];
++  let inString = false;
++  let escaped = false;
++  for (const char of text) {
++    if (inString) {
++      if (escaped) escaped = false;
++      else if (char === '\\') escaped = true;
++      else if (char === '"') inString = false;
++      continue;
++    }
++    if (char === '"') inString = true;
++    else if (char === '{') closers.push('}');
++    else if (char === '[') closers.push(']');
++    else if (char === '}' || char === ']') {
++      if (closers.pop() !== char) return null;
++    }
++  }
++  if (inString || closers.length === 0 || /[,:{[]\s*$/.test(text)) return null;
++  return text + closers.reverse().join('');
++}
+diff --git a/src/app/config.ts b/src/app/config.ts
+index 308e121..0761be4 100644
+--- a/src/app/config.ts
++++ b/src/app/config.ts
+@@ -101,6 +101,7 @@ const serverInstructionsConfigSchema = z.object({
+   forTools: z.string(),
+   fallback: z.string(),
+   forToolBounce: z.string(),
++  forToolStall: z.string(),
+   replacePatterns: z.array(replacePatternSchema),
+ });
+ 
+@@ -160,6 +161,7 @@ const serverMergedConfigSchema = z.object({
+   conversations: conversationsConfigSchema,
+   commands: z.object({ enabled: z.boolean(), wakeword: z.string() }),
+   enableWebSearch: z.boolean(),
++  stallRetry: z.boolean(),
+   customTools: customToolsConfigSchema,
+   instructions: serverInstructionsConfigSchema,
+   metrics: metricsConfigSchema,
+diff --git a/src/lumo-client/client.ts b/src/lumo-client/client.ts
+index 27a55e9..31c3dd9 100644
+--- a/src/lumo-client/client.ts
++++ b/src/lumo-client/client.ts
+@@ -34,7 +34,9 @@ import {
+ import { buildChatCompletionsBody, LUMO_CHAT_ENDPOINT, type LumoCompletionTarget } from './v2-body.js';
+ import { V2StreamProcessor } from './v2-stream.js';
+ import { getInstructionsConfig, getLogConfig, getConfigMode, getCustomToolsConfig, getEnableWebSearch } from '../app/config.js';
++import { getServerConfig } from '../app/config.js';
+ import { injectInstructionsIntoTurns } from './instructions.js';
++import { looksLikeStalledToolAnnouncement } from './stall.js';
+ import { countImages, prepareImageTurns, stripImagesForTitle, turnsHaveImages } from './images.js';
+ import { NativeToolCallProcessor, type NativeToolCallResult } from '../api/tools/native-tool-call-processor.js';
+ import { postProcessTitle } from '@lumo/lib/lumo-api-client/utils.js';
+@@ -318,6 +320,7 @@ export class LumoClient {
+             onReasoning = this.defaultOptions?.onReasoning,
+             maxImagesPerRequest = this.defaultOptions?.maxImagesPerRequest,
+             enableDescribeImageTool = this.defaultOptions?.enableDescribeImageTool ?? false,
++            customToolCallsDetected,
+         } = options;
+ 
+         const turn = turns[turns.length - 1];
+@@ -394,6 +397,30 @@ export class LumoClient {
+             logger.info(`[Lumo] ${responsePreview}`);
+         }
+ 
++        // Stall retry: Lumo announced an action but sent no tool call. Ask once for the
++        // call; its reply streams after the text already sent, as one response.
++        if (!isBounce && customToolCallsDetected && !main.native.misrouted
++            && getConfigMode() === 'server' && getServerConfig().stallRetry
++            && !customToolCallsDetected() && looksLikeStalledToolAnnouncement(main.content)) {
++            logger.info('Continuing stalled tool announcement');
++            const stallTurns: Turn[] = [
++                ...turns,
++                { role: Role.Assistant, content: main.content },
++                { role: Role.User, content: getServerConfig().instructions.forToolStall },
++            ];
++            onChunk?.('\n');
++            const continued = await this.chatWithHistory(stallTurns, onChunk, options, true);
++            const titleResult = titlePromise ? await titlePromise : null;
++            const title = titleResult?.content ? postProcessTitle(titleResult.content) : continued.title;
++            return {
++                ...continued,
++                message: { ...continued.message, content: `${main.content}\n${continued.message.content}` },
++                reasoning: [main.reasoning, continued.reasoning].filter(Boolean).join('\n') || undefined,
++                completionLength: main.content.length + (continued.completionLength ?? 0),
++                title,
++            };
++        }
++
+         // Bounce misrouted tool calls: ask Lumo to re-output as JSON text.
+         if (!isBounce && main.native.misrouted && main.native.toolCall) {
+             const bounceInstruction = buildBounceInstruction(main.native.toolCall);
+diff --git a/src/lumo-client/stall.ts b/src/lumo-client/stall.ts
+new file mode 100644
+index 0000000..a439e45
+--- /dev/null
++++ b/src/lumo-client/stall.ts
+@@ -0,0 +1,15 @@
++/**
++ * Detection of "stalled" replies: Lumo announces an action ("Retrying with the fix:",
++ * "Let me check the file.") but ends the message without the tool call.
++ */
++
++const ANNOUNCEMENT = /^(?:let me(?! know)|let's|i'll|i will|i'm going to|now i'll|next,? i'll|retrying|trying again)\b/i;
++
++export function looksLikeStalledToolAnnouncement(content: string): boolean {
++    const text = content.trim();
++    if (!text || /[}`]$/.test(text)) return false;
++    if (text.endsWith(':')) return true;
++    if (text.endsWith('?')) return false;
++    const sentences = text.split(/(?<=[.!])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
++    return ANNOUNCEMENT.test(sentences[sentences.length - 1] ?? '');
++}
+diff --git a/src/lumo-client/types.ts b/src/lumo-client/types.ts
+index 1249aac..76c6af2 100644
+--- a/src/lumo-client/types.ts
++++ b/src/lumo-client/types.ts
+@@ -171,6 +171,11 @@ export interface LumoClientOptions {
+     maxImagesPerRequest?: number;
+     /** Advertise Lumo's native describe_image tool when the turns carry images. */
+     enableDescribeImageTool?: boolean;
++    /**
++     * Set when the client sent custom tools: reports whether a tool call was detected
++     * in the streamed text so far. Enables the stall retry (server.stallRetry).
++     */
++    customToolCallsDetected?: () => boolean;
+ }
+ 
+ /** Result from a chat request. */
+diff --git a/tests/unit/stall-retry.test.ts b/tests/unit/stall-retry.test.ts
+new file mode 100644
+index 0000000..7ad24b8
+--- /dev/null
++++ b/tests/unit/stall-retry.test.ts
+@@ -0,0 +1,78 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { LumoClient } from '../../src/lumo-client/client.js';
++import { Role } from '../../src/lumo-client/types.js';
++import type { ProtonApiOptions } from '../../src/lumo-client/types.js';
++import { getServerConfig } from '../../src/app/config.js';
++
++function sseStream(chunks: object[]): ReadableStream<Uint8Array> {
++    const enc = new TextEncoder();
++    const lines = [...chunks.map((c) => `data:${JSON.stringify(c)}\n`), 'data:[DONE]\n'];
++    return new ReadableStream({
++        start(controller) {
++            for (const l of lines) controller.enqueue(enc.encode(l));
++            controller.close();
++        },
++    });
++}
++
++const cc = (content: string) => ({
++    object: 'CompletionChunk', model: 'lumo-max', choices: [{ index: 0, delta: { content } }],
++});
++
++function makeClient(replies: string[]) {
++    const sent: ProtonApiOptions[] = [];
++    const api = vi.fn(async (opts: ProtonApiOptions) => {
++        sent.push(opts);
++        return sseStream([cc(replies[Math.min(sent.length, replies.length) - 1])]);
++    });
++    return { client: new LumoClient(api as never, { enableEncryption: false }), api };
++}
++
++const CALL = '```json\n{"name":"user:execute_bash","arguments":{"command":"jq --version"}}\n```';
++
++describe('stall retry', () => {
++    beforeEach(() => { getServerConfig().stallRetry = true; });
++    afterEach(() => { getServerConfig().stallRetry = false; });
++
++    it('asks once for the announced call and streams it after the original text', async () => {
++        const { client, api } = makeClient(['Simplifying by using the system `jq` directly:', CALL]);
++        let streamed = '';
++        const res = await client.chatWithHistory(
++            [{ role: Role.User, content: 'go' }],
++            (c) => { streamed += c; },
++            { customToolCallsDetected: () => false },
++        );
++        expect(api).toHaveBeenCalledTimes(2);
++        expect(streamed).toBe('Simplifying by using the system `jq` directly:\n' + CALL);
++        expect(res.message.content).toBe(streamed);
++        const second = JSON.stringify(api.mock.calls[1][0].data);
++        expect(second).toContain(getServerConfig().instructions.forToolStall.trim().slice(0, 40));
++    });
++
++    it('does not retry when a tool call was already detected', async () => {
++        const { client, api } = makeClient(['Running it:']);
++        await client.chatWithHistory([{ role: Role.User, content: 'go' }], undefined, { customToolCallsDetected: () => true });
++        expect(api).toHaveBeenCalledTimes(1);
++    });
++
++    it('does not retry without custom tools, when disabled, or for a finished answer', async () => {
++        const a = makeClient(['Running it:']);
++        await a.client.chatWithHistory([{ role: Role.User, content: 'go' }]);
++        expect(a.api).toHaveBeenCalledTimes(1);
++
++        const b = makeClient(['The module is updated.']);
++        await b.client.chatWithHistory([{ role: Role.User, content: 'go' }], undefined, { customToolCallsDetected: () => false });
++        expect(b.api).toHaveBeenCalledTimes(1);
++
++        getServerConfig().stallRetry = false;
++        const c = makeClient(['Running it:']);
++        await c.client.chatWithHistory([{ role: Role.User, content: 'go' }], undefined, { customToolCallsDetected: () => false });
++        expect(c.api).toHaveBeenCalledTimes(1);
++    });
++
++    it('retries only once even if the follow-up stalls again', async () => {
++        const { client, api } = makeClient(['Retrying with corrections:', 'Retrying again:']);
++        await client.chatWithHistory([{ role: Role.User, content: 'go' }], undefined, { customToolCallsDetected: () => false });
++        expect(api).toHaveBeenCalledTimes(2);
++    });
++});
+diff --git a/tests/unit/tool-call-recovery.test.ts b/tests/unit/tool-call-recovery.test.ts
+new file mode 100644
+index 0000000..6267498
+--- /dev/null
++++ b/tests/unit/tool-call-recovery.test.ts
+@@ -0,0 +1,104 @@
++/**
++ * Tool call shapes seen from Lumo in nanocoder sessions that used to be lost.
++ */
++
++import { describe, it, expect } from 'vitest';
++import { StreamingToolDetector } from '../../src/api/tools/streaming-tool-detector.js';
++import { closeTruncatedJson, extractToolCalls } from '../../src/api/tools/types.js';
++import { looksLikeStalledToolAnnouncement } from '../../src/lumo-client/stall.js';
++
++function run(full: string, size: number) {
++  const detector = new StreamingToolDetector();
++  let text = '';
++  const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
++  for (let i = 0; i < full.length; i += size) {
++    const r = detector.processChunk(full.slice(i, i + size));
++    text += r.textToEmit;
++    calls.push(...r.completedToolCalls);
++  }
++  const f = detector.finalize();
++  text += f.textToEmit;
++  calls.push(...f.completedToolCalls);
++  return { text, calls };
++}
++
++const SIZES = [1, 3, 7, 50, 10_000];
++const bare = (name: string) => name.replace(/^user:/, '');
++
++describe('tool call recovery', () => {
++  it('unwraps an OpenAI-style tool_calls wrapper', () => {
++    const full = JSON.stringify({
++      previous_reasoning_note: 'Reviewed imdl flags.',
++      tool_calls: [{ id: 'bash_1', name: 'user:execute_bash', arguments: { command: 'imdl --help' } }],
++    });
++    for (const size of SIZES) {
++      const { calls, text } = run(full, size);
++      expect(calls.map((c) => bare(c.name))).toEqual(['execute_bash']);
++      expect(calls[0].arguments).toEqual({ command: 'imdl --help' });
++      expect(text.trim()).toBe('');
++    }
++  });
++
++  it('detects an inline call after prose that is missing its last brace', () => {
++    const prose = 'Let me verify the jq construction (desktop entries pass those):';
++    const full = prose + '{"name":"user:execute_bash","arguments":{"description":"Test imdl","command":"imdl torrent show --json /tmp/x.torrent | jq -r \'.info_hash\'"}';
++    for (const size of SIZES) {
++      const { calls, text } = run(full, size);
++      expect(calls.map((c) => bare(c.name))).toEqual(['execute_bash']);
++      expect(calls[0].arguments.command).toContain('imdl torrent show');
++      expect(text).toBe(prose);
++    }
++  });
++
++  it('detects an inline call followed by more text', () => {
++    const full = 'Running it now: {"name": "read_file", "arguments": {"path": "a.nix"}} and then I will edit.';
++    for (const size of SIZES) {
++      const { calls, text } = run(full, size);
++      expect(calls.map((c) => c.name)).toEqual(['read_file']);
++      expect(text).toBe('Running it now:  and then I will edit.');
++    }
++  });
++
++  it('leaves inline JSON in prose alone', () => {
++    const full = 'Set it to {"enabled": true} in the config, or use `${pkgs.jq}/bin/jq`. Done.';
++    for (const size of SIZES) {
++      const { calls, text } = run(full, size);
++      expect(calls).toEqual([]);
++      expect(text).toBe(full);
++    }
++  });
++
++  it('extractToolCalls handles plain, wrapped and unrelated JSON', () => {
++    expect(extractToolCalls({ name: 'a', arguments: {} })).toHaveLength(1);
++    expect(extractToolCalls({ tool_calls: [{ function: { name: 'a', arguments: '{}' } }, { name: 'b', arguments: {} }] })).toHaveLength(2);
++    expect(extractToolCalls({ function_call: { name: 'a', arguments: {} } })).toHaveLength(1);
++    expect(extractToolCalls({ tool_calls: 'nope' })).toEqual([]);
++    expect(extractToolCalls([1, 2])).toEqual([]);
++  });
++
++  it('closeTruncatedJson only closes brackets after a complete value', () => {
++    expect(closeTruncatedJson('{"a":{"b":[1,"x"')).toBe('{"a":{"b":[1,"x"]}}');
++    expect(closeTruncatedJson('{"a":{"b":"x')).toBeNull();
++    expect(closeTruncatedJson('{"a":{"b":1,')).toBeNull();
++    expect(closeTruncatedJson('{"a":{')).toBeNull();
++    expect(closeTruncatedJson('{"a":1}')).toBeNull();
++    expect(closeTruncatedJson('{"a":]')).toBeNull();
++  });
++});
++
++describe('looksLikeStalledToolAnnouncement', () => {
++  it.each([
++    'The jq path issue is because jq has multiple outputs. Retrying with corrections:',
++    'Quoting tangled that command; simplifying by using the system `jq` directly:',
++    'Done reading. Let me check the flake next.',
++    "I'll run the tests now.",
++  ])('flags %s', (text) => expect(looksLikeStalledToolAnnouncement(text)).toBe(true));
++
++  it.each([
++    'Want me to rewrite the module to use `pkgs.intermodal`?',
++    'The module now converts .torrent files to magnet links.',
++    'Let me know if you want the aria2c variant instead.',
++    'Here is the call:\n```json\n{"name":"x","arguments":{}}\n```',
++    '',
++  ])('does not flag %s', (text) => expect(looksLikeStalledToolAnnouncement(text)).toBe(false));
++});

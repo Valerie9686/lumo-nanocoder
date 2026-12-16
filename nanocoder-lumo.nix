@@ -22,12 +22,14 @@ let
       server = {
         inherit port;
         nativeTools = false;
+        stallRetry = true;
         customTools.enabled = true;
         instructions = {
           injectInto = "last";
           template = builtins.readFile ./instructions/template.txt;
           forTools = builtins.readFile ./instructions/for-tools.txt;
           forToolBounce = builtins.readFile ./instructions/for-tool-bounce.txt;
+          forToolStall = builtins.readFile ./instructions/for-tool-stall.txt;
         };
         reasoning = {
           default = "high";
