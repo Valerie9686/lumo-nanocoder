@@ -4,6 +4,8 @@
   lumo-tamer,
   name ? "nanocoder-lumo",
   port ? 3033,
+  settings ? { },
+  tamerSettings ? { },
 }:
 let
   inherit (pkgs) lib;
@@ -15,29 +17,31 @@ let
     "apertus-15"
   ];
 
-  tamerSettings = (pkgs.formats.yaml { }).generate "lumo-tamer-managed.yaml" {
-    server = {
-      inherit port;
-      nativeTools = false;
-      customTools.enabled = true;
-      instructions = {
-        injectInto = "last";
-        template = builtins.readFile ./instructions/template.txt;
-        forTools = builtins.readFile ./instructions/for-tools.txt;
-        forToolBounce = builtins.readFile ./instructions/for-tool-bounce.txt;
+  tamerConfig = (pkgs.formats.yaml { }).generate "lumo-tamer-managed.yaml" (
+    lib.recursiveUpdate {
+      server = {
+        inherit port;
+        nativeTools = false;
+        customTools.enabled = true;
+        instructions = {
+          injectInto = "last";
+          template = builtins.readFile ./instructions/template.txt;
+          forTools = builtins.readFile ./instructions/for-tools.txt;
+          forToolBounce = builtins.readFile ./instructions/for-tool-bounce.txt;
+        };
+        reasoning = {
+          default = "high";
+          surfaceThinking = true;
+        };
+        log.target = "file";
       };
-      reasoning = {
-        default = "high";
-        surfaceThinking = true;
-      };
-      log.target = "file";
-    };
-    # Own keychain entry, so the vault key of an existing lumo-tamer setup is never read or replaced.
-    auth.vault.keychain.account = "lumo-nanocoder-vault-key";
-  };
+      # Own keychain entry, so the vault key of an existing lumo-tamer setup is never read or replaced.
+      auth.vault.keychain.account = "lumo-nanocoder-vault-key";
+    } tamerSettings
+  );
 
   agentsConfig = (pkgs.formats.json { }).generate "agents.config.json" {
-    nanocoder = {
+    nanocoder = lib.recursiveUpdate {
       providers = [
         {
           name = "lumo";
@@ -51,7 +55,7 @@ let
         enabled = true;
         toolMode = "native";
       };
-    };
+    } settings;
   };
 in
 pkgs.writeShellApplication {
@@ -69,11 +73,11 @@ pkgs.writeShellApplication {
   passthru = {
     inherit
       nanocoder
-      tamerSettings
       agentsConfig
       port
       models
       ;
+    tamerSettings = tamerConfig;
   };
 
   text = ''
@@ -94,7 +98,7 @@ pkgs.writeShellApplication {
 
     config="$LUMO_TAMER_HOME/config.yaml"
     touch "$config"
-    layers=("$config" ${tamerSettings})
+    layers=("$config" ${tamerConfig})
     if [ -n "''${NANOCODER_LUMO_EXTRA_CONFIG:-}" ]; then
       layers+=("$NANOCODER_LUMO_EXTRA_CONFIG")
     fi

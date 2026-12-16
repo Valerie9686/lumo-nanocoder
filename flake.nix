@@ -123,7 +123,7 @@
           '';
         });
 
-        mkLauncher =
+        mkLauncher = pkgs.lib.makeOverridable (
           args:
           import ./nanocoder-lumo.nix (
             {
@@ -131,7 +131,8 @@
               nanocoder = nanocoder-pkg;
             }
             // args
-          );
+          )
+        );
       in
       {
         packages = {
@@ -162,5 +163,8 @@
           '';
         };
       }
-    );
+    )
+    // {
+      homeManagerModules.default = import ./hm-module.nix self;
+    };
 }
